@@ -132,6 +132,8 @@ open class ESPDevice {
     /// Advertisement data for BLE device
     /// This property is read-only
     public private(set) var advertisementData:[String:Any]?
+    /// When true, a BLE version info write that fails with ATT insufficient authentication or encryption is retried on the same link.
+    private let bleRetryOnInsufficientSecurity: Bool
     
     private var transportLayer: ESPCommunicable!
     private var provision: ESPProvision!
@@ -153,7 +155,8 @@ open class ESPDevice {
     ///   - transport: Mode of transport.
     ///   - proofOfPossession: Pop of device.
     ///   - softAPPassword: Password in case SoftAP device.
-    public init(name: String, security: ESPSecurity, transport: ESPTransport, proofOfPossession:String? = nil, username:String? = nil, network: ESPNetworkType? = nil, softAPPassword:String? = nil, advertisementData: [String:Any]? = nil) {
+    ///   - bleRetryOnInsufficientSecurity: Retry the BLE version info write on the same link while iOS is pairing. Defaults to false.
+    public init(name: String, security: ESPSecurity, transport: ESPTransport, proofOfPossession:String? = nil, username:String? = nil, network: ESPNetworkType? = nil, softAPPassword:String? = nil, advertisementData: [String:Any]? = nil, bleRetryOnInsufficientSecurity: Bool = false) {
         ESPLog.log("Intializing ESPDevice with name:\(name), security:\(security), transport:\(transport), proofOfPossession:\(proofOfPossession ?? "nil") and softAPPassword:\(softAPPassword ?? "nil")")
         self.deviceName = name
         self.security = security
@@ -163,6 +166,7 @@ open class ESPDevice {
         self.proofOfPossession = proofOfPossession
         self.softAPPassword = softAPPassword
         self.advertisementData = advertisementData
+        self.bleRetryOnInsufficientSecurity = bleRetryOnInsufficientSecurity
     }
     
     /// Establish session with device to allow data transmission.
@@ -703,10 +707,7 @@ open class ESPDevice {
     private func getDeviceVersionInfo(completionHandler: @escaping (ESPSessionStatus) -> Void) {
         switch transport {
         case .ble:
-            ESPLog.log("Get Device Version Info")
-            espBleTransport.SendConfigData(path: espBleTransport.utility.versionPath, data: Data("ESP".utf8)) { response, error in
-                self.processVersionInfoResponse(response: response, error: error, completionHandler: completionHandler)
-            }
+            sendBleVersionInfoRequest(retriesRemaining: bleRetryOnInsufficientSecurity ? ESPDevice.versionInfoRetryCount : 0, completionHandler: completionHandler)
         default:
             espSoftApTransport.SendConfigData(path: espSoftApTransport.utility.versionPath, data: Data("ESP".utf8)) { response, error in
                 self.processVersionInfoResponse(response: response, error: error, completionHandler: completionHandler)
@@ -714,6 +715,30 @@ open class ESPDevice {
         }
     }
     
+    private static let versionInfoRetryCount = 6
+    private static let versionInfoRetryInterval: TimeInterval = 5
+
+    /// Sends the BLE version info request. While iOS is pairing, the write fails with ATT insufficient
+    /// authentication or encryption (5 or 15). Those errors are retried on the same peripheral.
+    ///
+    /// - Parameters:
+    ///     - retriesRemaining: Number of retries left after the current attempt.
+    ///     - completionHandler: Invoked when the request succeeds or fails without a retry left.
+    private func sendBleVersionInfoRequest(retriesRemaining: Int, completionHandler: @escaping (ESPSessionStatus) -> Void) {
+        ESPLog.log("Get Device Version Info")
+        espBleTransport.SendConfigData(path: espBleTransport.utility.versionPath, data: Data("ESP".utf8)) { response, error in
+            if retriesRemaining > 0, let attError = error as? CBATTError,
+               attError.code == .insufficientAuthentication || attError.code == .insufficientEncryption {
+                ESPLog.log("Version info write requires pairing, retrying. Retries remaining: \(retriesRemaining)")
+                DispatchQueue.main.asyncAfter(deadline: .now() + ESPDevice.versionInfoRetryInterval) {
+                    self.sendBleVersionInfoRequest(retriesRemaining: retriesRemaining - 1, completionHandler: completionHandler)
+                }
+                return
+            }
+            self.processVersionInfoResponse(response: response, error: error, completionHandler: completionHandler)
+        }
+    }
+
     /// Process response for version information request.
     ///
     /// - Parameters:
